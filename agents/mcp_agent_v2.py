@@ -5,6 +5,15 @@ Lab 2: TAO Agent with FastMCP Weather Server
 A TRUE agentic implementation where the LLM dynamically selects which
 tools to call and when to stop. This demonstrates:
 
+* **MCP Discovery**: the agent asks the server which tools exist
+  (`tools/list`) and BUILDS its prompt from the answer - nothing about the
+  tools is hardcoded in this file.
+* **LLM-Driven Control Flow**: Agent loop runs until LLM says "DONE"
+* **Dynamic Tool Selection**: LLM chooses which MCP tool to invoke each step
+* **TAO Protocol**: Full thought/action/observation trace with real agent behavior
+
+Example Flow:
+geocode → get_weather → convert_c_to_f → DONE
 
 Prerequisites: FastMCP weather server must be running on localhost:8000
 """
@@ -22,9 +31,40 @@ from langchain_ollama import ChatOllama
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 1.  System prompt TEMPLATE                                       ║
 # ╚══════════════════════════════════════════════════════════════════╝
+# Note what is NOT here: the tool list. The {placeholders} below are filled
+# in at runtime from what the MCP server advertises, so this agent works
+# with whatever tools the server happens to expose.
 SYSTEM_TEMPLATE = textwrap.dedent("""
 You are a weather information agent.
 
+The tools below were discovered from the MCP server at runtime.
+Use ONLY these tools:
+
+{tool_catalogue}
+
+IMPORTANT: When the observations already answer the user's question, stop calling
+tools and respond with:
+Thought: <why you are done>
+Action: DONE
+Args: {{}}
+
+Rules:
+- NEVER invent argument values (coordinates, IDs, codes). If you do not have a
+  value yet, first call the tool that produces it.
+- NEVER pass a tool's own output back into that same tool.
+- Call each tool only once unless a genuinely new value needs it.
+- As soon as the observations answer the question, reply with Action: DONE.
+
+For each step where you need to call a tool, respond with EXACTLY three lines:
+
+Thought: <your reasoning about what to do next>
+Action: <exact tool name: {tool_names}, or DONE>
+Args: <valid JSON arguments for the tool>
+
+Examples (these show the FORMAT - use real values for the actual request):
+{tool_examples}
+
+Do NOT add extra text. Do NOT explain after your three lines.
 """).strip()
 
 # Regex patterns for parsing LLM responses
@@ -34,7 +74,57 @@ ARGS_RE = re.compile(r"Args:\s*(\{.*?\})(?:\s|$)", re.S | re.IGNORECASE)
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 2.  Turn DISCOVERED MCP tools into prompt text                   ║
 # ╚══════════════════════════════════════════════════════════════════╝
+# Every MCP tool arrives with a name, a description, and an inputSchema
+# (JSON Schema describing its arguments). That is everything we need to
+# describe it to the LLM - which is why adding a tool to the server
+# automatically teaches this agent about it, with no code change here.
+_SAMPLE_VALUES = {"string": '"example"', "number": "0.0",
+                  "integer": "0", "boolean": "true"}
 
+
+def _params(tool) -> dict:
+    """Return the {name: schema} argument properties of an MCP tool."""
+    schema = getattr(tool, "inputSchema", None) or {}
+    return schema.get("properties", {}) or {}
+
+
+def _sample(prop: dict) -> str:
+    """A placeholder value of the right JSON type, for the examples."""
+    return _SAMPLE_VALUES.get(prop.get("type"), '"value"')
+
+
+def format_tool_catalogue(tools) -> str:
+    """Render discovered MCP tools as the tool list for the system prompt."""
+    blocks = []
+    for tool in tools:
+        params = _params(tool)
+        signature = ", ".join(f"{n}: {p.get('type', 'any')}" for n, p in params.items())
+        block = [f"{tool.name}({signature})"]
+        description = (tool.description or "").strip()
+        if description:
+            block.append(f"    {description.splitlines()[0]}")
+        blocks.append("\n".join(block))
+    return "\n\n".join(blocks)
+
+
+def format_tool_examples(tools) -> str:
+    """Build one worked Thought/Action/Args example per discovered tool."""
+    examples = []
+    for tool in tools:
+        args = ", ".join(f'"{n}": {_sample(p)}' for n, p in _params(tool).items())
+        examples.append(f"Thought: I need to use {tool.name}\n"
+                        f"Action: {tool.name}\n"
+                        f"Args: {{{args}}}")
+    return "\n\n".join(examples)
+
+
+def build_system_prompt(tools) -> str:
+    """Fill the template with the tools the MCP server just advertised."""
+    return SYSTEM_TEMPLATE.format(
+        tool_catalogue=format_tool_catalogue(tools),
+        tool_names=", ".join(t.name for t in tools),
+        tool_examples=format_tool_examples(tools),
+    )
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 3.  Robust unwrap helper                                         ║
@@ -82,10 +172,31 @@ def extract_city(prompt: str) -> Optional[str]:
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 5.  Dynamic TAO loop with LLM-controlled tool selection          ║
 # ╚══════════════════════════════════════════════════════════════════╝
+async def run_dynamic(city: str, question: str, max_steps: int = 10) -> None:
+    """
+    Run a dynamic TAO agent loop where the LLM decides which tools to call.
+
+    Args:
+        city: The city to query about
+        question: The user's question, passed to the LLM as-is
+        max_steps: Maximum number of tool calls to prevent infinite loops
+    """
     llm = ChatOllama(model="llama3.2", temperature=0.0)
 
     async with Client("http://127.0.0.1:8000/mcp/") as mcp:
+        # ---- MCP DISCOVERY: ask the server what it offers (tools/list) ----
+        # This is the same call scripts/discover_tools.py made. The agent's
+        # prompt is built from the RESULT, so the server is the single source
+        # of truth for what tools exist.
+        tools = await mcp.list_tools()
+        tool_names = {t.name for t in tools}
+        print(f"\n🔎 Discovered {len(tools)} tool(s) from the MCP server: "
+              f"{', '.join(sorted(tool_names))}")
 
+        messages = [
+            {"role": "system", "content": build_system_prompt(tools)},
+            {"role": "user", "content": question},
+        ]
 
         print("\n" + "="*60)
         print("Dynamic TAO Agent - LLM Controls Tool Selection")
@@ -99,6 +210,26 @@ def extract_city(prompt: str) -> Optional[str]:
         for step in range(1, max_steps + 1):
             print(f"[Step {step}]")
 
+            # Get LLM's decision
+            response = llm.invoke(messages).content.strip()
+
+            # Small models sometimes plan several steps at once. Keep only the
+            # FIRST Thought/Action/Args triple - the loop will ask again next turn.
+            triples = response.split("Thought:")
+            if len(triples) > 2:
+                response = "Thought:" + triples[1].rstrip()
+            print(response)
+
+            # Parse the action. Small models sometimes signal completion as a bare
+            # "Thought: DONE" with no Action line, so treat that as DONE too.
+            action_match = ACTION_RE.search(response)
+            if action_match:
+                action = action_match.group(1).lower()
+            elif re.search(r"\bDONE\b", response, re.IGNORECASE):
+                action = "done"
+            else:
+                print("\n❌ Error: Could not parse Action from LLM response")
+                return
 
             # Check if LLM says we're done
             if action == "done":
@@ -128,6 +259,14 @@ def extract_city(prompt: str) -> Optional[str]:
                 print(f"\n  (tools used: {', '.join(dict.fromkeys(n for n, _ in gathered))})")
                 return
 
+            # Only tools the server actually advertised can be called
+            if action not in tool_names:
+                print(f"\n⚠️  '{action}' was not discovered from the server; asking the LLM to retry")
+                messages.append({"role": "assistant", "content": response})
+                messages.append({"role": "user", "content":
+                                 f"Observation: '{action}' is not an available tool. "
+                                 f"Valid tools: {', '.join(sorted(tool_names))}, or DONE."})
+                continue
 
             # Parse arguments
             args_match = ARGS_RE.search(response)
@@ -141,7 +280,11 @@ def extract_city(prompt: str) -> Optional[str]:
                 print(f"\n❌ Error: Invalid JSON in Args: {e}")
                 return
 
+            # Dynamically call the tool the LLM selected
+            print(f"\n→ Calling MCP tool: {action}({json.dumps(args)})")
 
+            try:
+                result = unwrap(await mcp.call_tool(action, args))
             except ToolError as e:
                 print(f"❌ MCP Error: {e}\n")
                 # Add error to conversation and let LLM try to recover
@@ -158,6 +301,18 @@ def extract_city(prompt: str) -> Optional[str]:
                 messages.append({"role": "assistant", "content": response})
                 messages.append({"role": "user", "content": f"Observation: {result}"})
                 continue
+
+            # Record the result - by tool name, whatever the tool happened to be
+            gathered.append((action, result))
+
+            # Show observation
+            observation = f"Observation: {json.dumps(result) if isinstance(result, dict) else result}"
+            print(observation)
+            print()
+
+            # Add to conversation history
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "user", "content": observation})
 
         # Max steps reached
         print(f"\n⚠️  Reached maximum steps ({max_steps}) without completion")

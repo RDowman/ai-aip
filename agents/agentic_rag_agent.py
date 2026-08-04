@@ -67,29 +67,150 @@ def haversine_miles(lat1, lon1, lat2, lon2):
 
 
 # >>>>> MERGE SECTION 1: tools the agent can call (+ grounding helper) >>>>>
-# TODO (merge): search_documents, ground_office, distance_to, city_facts, and DISPATCH
-DISPATCH = {}
+# search_documents -> RAG retrieval (the model may call it again with a better query)
+# ground_office    -> resolve an office name to its real city from the docs
+#                     (e.g. "HQ" -> "New York"), or report not_found - never invents one
+# distance_to / city_facts -> live tools.  DISPATCH maps a tool name to its function.
+def search_documents(args, state):
+    query = args.get("query", "")
+    snippets = collection.query(query_texts=[query], n_results=3)["documents"][0]
+    for s in snippets:
+        if s not in state["retrieved"]:
+            state["retrieved"].append(s)
+    print(f"    [RAG] retrieved {len(snippets)} snippet(s) for {query!r}")
+    return {"query": query, "snippets": snippets}
+
+
+def ground_office(place, state):
+    """Match an office name to a retrieved doc line and return its real city,
+    or not_found - so the agent can't invent an office that isn't in the data."""
+    snippets = collection.query(query_texts=[place], n_results=3)["documents"][0]
+    for s in snippets:
+        if s not in state["retrieved"]:
+            state["retrieved"].append(s)
+    skip = {"office", "the", "of", "to", "me", "location", "city"}
+    words = [w for w in re.findall(r"[a-z]+", place.lower()) if w not in skip and len(w) >= 2]
+    for s in snippets:
+        if any(w in s.lower() for w in words) and "," in s:
+            office, city = s.split(",")[0].strip(), s.split(",")[1].strip()
+            print(f"    [GROUND] {place!r} -> {office!r} in {city!r}")
+            return {"status": "ok", "office": office, "city": city}
+    available = [s.split(",")[0].strip() for s in snippets if "," in s]
+    print(f"    [GROUND] {place!r} -> NOT FOUND")
+    return {"status": "not_found", "available_offices": available}
+
+
+def distance_to(args, state):
+    place = args.get("destination") or args.get("city") or args.get("office") or ""
+    g = ground_office(place, state)
+    if g["status"] == "not_found":
+        return {"error": f"no office matching {place!r}", "available_offices": g["available_offices"]}
+    lat, lon = geocode(g["city"])
+    if lat is None:
+        return {"error": f"could not geocode {g['city']}"}
+    miles = round(haversine_miles(state["start"]["lat"], state["start"]["lon"], lat, lon), 2)
+    return {"office": g["office"], "city": g["city"], "distance_miles": miles, "from": state["start"]["city"]}
+
+
+def city_facts(args, state):
+    g = ground_office(args.get("city") or args.get("office") or "", state)
+    if g["status"] == "not_found":
+        return {"error": "no such office", "available_offices": g["available_offices"]}
+    messages = [{"role": "system", "content": "Give exactly 3 short facts, one per line starting with '-'."},
+                {"role": "user", "content": f"Three facts about {g['city']}."}]
+    out = client.chat.completions.create(model=MODEL, messages=messages).choices[0].message.content
+    facts = [line.lstrip("- ").strip() for line in out.splitlines() if line.strip().startswith("-")][:3]
+    return {"city": g["city"], "facts": facts}
+
+
+DISPATCH = {"search_documents": search_documents, "distance_to": distance_to, "city_facts": city_facts}
 # >>>>> END MERGE SECTION 1 >>>>>
 
 
 # >>>>> MERGE SECTION 2: tool schemas (enable native tool-calling) + system prompt >>>>>
-# TODO (merge): TOOLS_SCHEMA (the JSON function schemas) and SYSTEM (the prompt)
-TOOLS_SCHEMA = []
-SYSTEM = "TODO (merge)"
+# TOOLS_SCHEMA is the standard OpenAI-style tool schema. We pass it straight to the
+# model with tools=... and read the calls the model chose back from message.tool_calls.
+TOOLS_SCHEMA = [
+    {"type": "function", "function": {"name": "search_documents",
+        "description": "Retrieve office-document snippets. Call first; call again with a better query if needed.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+    {"type": "function", "function": {"name": "distance_to",
+        "description": "Miles from the user's starting location to an office/city.",
+        "parameters": {"type": "object", "properties": {"destination": {"type": "string"}}, "required": ["destination"]}}},
+    {"type": "function", "function": {"name": "city_facts",
+        "description": "Three interesting facts about a city.",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+]
+
+SYSTEM = (
+    "You answer questions about company offices using ONLY the office documents. "
+    "Always call search_documents FIRST. Answer ONLY what was asked - do not list other "
+    "offices or call distance_to/city_facts for offices the user did not mention. "
+    "For 'tell me about <office>', search that office and describe it (its city and snippet); "
+    "compute distance only if asked. For 'which is closer', call distance_to for each office. "
+    "Never substitute a similarly named office for the one the user asked about - if the exact "
+    "office the user named is not in the documents, say that, even if a close name exists. "
+    'If a tool returns {"error": ..., "available_offices": [...]}, say that office does not exist '
+    "and list the ones that do - never invent one. Keep answers concise; finish with plain text.")
 # >>>>> END MERGE SECTION 2 >>>>>
 
 
 # >>>>> MERGE SECTION 3: self-check gate >>>>>
-# TODO (merge): return {"complete": bool, "missing": str} from a simple check
+# Deterministic check: accept a non-empty answer that is grounded (documents were
+# retrieved). It does NOT require listing every office - a focused question gets a
+# focused answer - so it never forces needless extra retrieval.
 def validate_answer(answer, state):
+    if not (answer or "").strip():
+        return {"complete": False, "missing": "the answer is empty"}
+    if not state["retrieved"]:
+        return {"complete": False, "missing": "no documents retrieved - search first"}
     return {"complete": True, "missing": ""}
 # >>>>> END MERGE SECTION 3 >>>>>
 
 
 # >>>>> MERGE SECTION 4: the agent loop (the MODEL drives it) >>>>>
-# TODO (merge): run_agent - the model decides each step (call tools, or final answer)
+# Each step the model either (a) calls tools - we run them and feed the results
+# back - or (b) gives a final answer, which we run through the self-check.
 def run_agent(user_query, start, max_steps=8):
-    pass
+    state = {"start": start, "retrieved": []}
+    messages = [{"role": "system", "content": SYSTEM},
+                {"role": "user", "content": f"My starting location is {start['city']}. {user_query}"}]
+    for step in range(1, max_steps + 1):
+        print(f"\n[AGENT] step {step}: asking the model what to do...")
+        # Native tool-calling: hand the model the tool schemas; it replies either with
+        # tool calls to run (message.tool_calls) or with a final plain-text answer.
+        resp = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=TOOLS_SCHEMA, tool_choice="auto", temperature=0)
+        message = resp.choices[0].message
+
+        # The model chose to call one or more tools: run each, feed the results back,
+        # and loop so the model can decide what to do next.
+        if getattr(message, "tool_calls", None):
+            messages.append({"role": "assistant", "content": message.content or "", "tool_calls": [
+                {"id": tc.id, "type": "function",
+                 "function": {"name": tc.function.name, "arguments": tc.function.arguments}} for tc in message.tool_calls]})
+            for tc in message.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except Exception:
+                    args = {}
+                print(f"    [AGENT decision] call {tc.function.name}({json.dumps(args)})")
+                result = DISPATCH.get(tc.function.name, lambda a, s: {"error": "unknown tool"})(args, state)
+                print(f"    [observation] {json.dumps(result)[:200]}")
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
+            continue
+
+        # No tool call -> the model gave its final answer
+        answer = message.content or ""
+        verdict = validate_answer(answer, state)
+        print(f"    [SELF-CHECK] complete={verdict['complete']} {verdict['missing']}")
+        if verdict["complete"]:
+            print("\n" + "=" * 60 + f"\nFINAL ANSWER:\n{answer}\n" + "=" * 60)
+            return
+        messages += [{"role": "assistant", "content": answer},
+                     {"role": "user", "content": f"Missing: {verdict['missing']}. Use the tools, then answer."}]
+        continue
+    print("[AGENT] reached max steps without a final answer.")
 # >>>>> END MERGE SECTION 4 >>>>>
 
 
